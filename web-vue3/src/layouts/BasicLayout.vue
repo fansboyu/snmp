@@ -113,6 +113,10 @@ async function changePassword(): Promise<void> {
           <el-icon><Bell /></el-icon>
           <span>告警中心</span>
         </el-menu-item>
+        <el-menu-item index="/probes">
+          <el-icon><Monitor /></el-icon>
+          <span>主动拨测</span>
+        </el-menu-item>
         <el-menu-item index="/syslog">
           <el-icon><Document /></el-icon>
           <span>系统日志</span>

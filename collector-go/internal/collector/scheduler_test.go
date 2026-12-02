@@ -2,6 +2,7 @@ package collector
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -189,5 +190,78 @@ func TestSNMPHonorsDeviceContextDeadline(t *testing.T) {
 	engine.collectDevice(ctx, Device{Host: "127.0.0.1", Port: socket.LocalAddr().(*net.UDPAddr).Port, SNMPVersion: "2c"}, nil)
 	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
 		t.Fatalf("SNMP ignored task deadline: %s", elapsed)
+	}
+}
+
+type metricPersistenceStore struct {
+	Store
+	writeErr error
+	scans    []MetricScan
+}
+
+func (s *metricPersistenceStore) SaveInterfaceSamples(context.Context, []InterfaceMetricSample) error {
+	return s.writeErr
+}
+
+func (s *metricPersistenceStore) SaveMetricScans(_ context.Context, scans []MetricScan) error {
+	s.scans = scans
+	return nil
+}
+
+func TestMetricDiagnosticsCountPersistedSamples(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status string
+		saved  int
+	}{
+		{"one interface metadata write failed", nil, "partial", 1},
+		{"sample batch write failed", errors.New("test write error"), "failed", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &metricPersistenceStore{writeErr: tc.err}
+			engine := Engine{Store: store}
+			engine.persistMetricCollection(context.Background(), nil,
+				[]InterfaceMetricSample{{MetricID: 1, CreatedAt: now}},
+				[]MetricScan{{MetricID: 1, Status: "partial", ReadCount: 2}})
+			scan := store.scans[0]
+			if scan.Status != tc.status || scan.ReadCount != 2 || scan.SavedCount != tc.saved ||
+				(scan.LastValidSampleAt.Equal(now) != (tc.saved > 0)) {
+				t.Fatalf("unexpected diagnostic: %+v", scan)
+			}
+		})
+	}
+}
+
+type notificationDecisionStore struct {
+	Store
+	followed  bool
+	decisions map[string]string
+}
+
+func (s *notificationDecisionStore) InterfaceNotificationFollowed(context.Context, int64) (bool, error) {
+	return s.followed, nil
+}
+
+func (s *notificationDecisionStore) RecordNotificationDecision(_ context.Context, _ int64, _, channel, reason string, _ []AlertNotification) error {
+	s.decisions[channel] = reason
+	return nil
+}
+
+func TestInterfaceDownNotificationRequiresFollow(t *testing.T) {
+	for _, tc := range []struct {
+		followed     bool
+		email, wecom string
+	}{
+		{false, "port_not_followed", "port_not_followed"},
+		{true, "queued", "unconfigured"},
+	} {
+		store := &notificationDecisionStore{followed: tc.followed, decisions: map[string]string{}}
+		engine := Engine{Store: store, Notifications: NotificationSettings{Enabled: true, Targets: []string{"test@example.invalid"}}}
+		engine.queueAlertNotifications(context.Background(), AlertEvent{ID: 1, InterfaceID: 2, Title: "接口状态 Down"}, "triggered")
+		if store.decisions["email"] != tc.email || store.decisions["wecom_app"] != tc.wecom {
+			t.Fatalf("followed=%t: unexpected decisions: %v", tc.followed, store.decisions)
+		}
 	}
 }

@@ -3,7 +3,7 @@ import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import * as echarts from 'echarts'
 import { StarFilled } from '@element-plus/icons-vue'
 import type { DeviceInterface, PortTrafficResult } from '../services/api'
-import { formatRate, localTime, dataStatusNames } from '../services/traffic-format'
+import { formatRate, localTime, dataStatusNames, trafficDiagnostic } from '../services/traffic-format'
 
 const props = defineProps<{
   port: DeviceInterface
@@ -67,6 +67,7 @@ onBeforeUnmount(() => { observer?.disconnect(); chart?.dispose() })
       <div><span>↓ 当前入速率</span><strong>{{ error ? '—' : formatRate(summary?.in_bps) }}</strong><small>{{ usage(error ? null : summary?.in_utilization) }}</small></div>
       <div><span>↑ 当前出速率</span><strong>{{ error ? '—' : formatRate(summary?.out_bps) }}</strong><small>{{ usage(error ? null : summary?.out_utilization) }}</small></div>
     </div>
+    <p v-if="trafficDiagnostic(traffic)" class="followed-port-diagnostic">{{ trafficDiagnostic(traffic) }}</p>
     <div class="followed-port-plot" ref="plotRef" />
     <div v-if="!hasPoints" class="followed-port-empty">{{ loading ? '加载端口趋势…' : error ? '趋势加载失败，请刷新重试' : '最近 1 小时暂无有效流量样本' }}</div>
     <div v-if="hasPoints" class="followed-port-legend"><span class="in">入方向</span><span class="out">出方向</span></div>
@@ -87,6 +88,7 @@ onBeforeUnmount(() => { observer?.disconnect(); chart?.dispose() })
 .followed-port-rates{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:16px 0 8px}
 .followed-port-rates span,.followed-port-rates small{display:block;color:#64748b;font-size:12px}
 .followed-port-rates strong{display:block;font-size:clamp(18px,1.7vw,24px);font-weight:600;color:#172033;margin:5px 0;font-variant-numeric:tabular-nums;white-space:nowrap}
+.followed-port-diagnostic{font-size:12px;color:#92400e;overflow-wrap:anywhere}
 .followed-port-plot{height:128px;width:100%;min-width:0}
 .followed-port-empty{margin-top:-128px;height:128px;display:flex;align-items:center;justify-content:center;color:#64748b;font-size:12px}
 .followed-port-legend{display:flex;justify-content:center;gap:16px;font-size:12px;color:#64748b}

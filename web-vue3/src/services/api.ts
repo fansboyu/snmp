@@ -106,6 +106,8 @@ export interface CreateDevicePayload {
 }
 
 export interface DeviceInterface {
+  notification_followed?: boolean
+  oper_status_sampled_at?: string | null
   error_counters?: {name:string;value:string;sampled_at:string}[]
   device_host?: string
   admin_status?: string | null
@@ -123,6 +125,26 @@ export interface DeviceInterface {
   if_alias?: string | null
   oper_status?: string | null
   last_seen_at?: string
+}
+
+export function setPortNotificationFollow(id: string, followed: boolean): Promise<{notification_followed: boolean}> {
+  return request(`/api/interfaces/${encodeURIComponent(id)}/notification-follow`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ followed })
+  })
+}
+
+export interface SnmpMetricScan {
+  metric_id: string
+  metric_name: string
+  status: string
+  reason: string
+  read_count: number | null
+  saved_count: number | null
+  last_valid_sample_at: string | null
+}
+
+export function listSnmpMetricScans(deviceId: string): Promise<SnmpMetricScan[]> {
+  return request(`/api/metrics/snmp-status?deviceId=${encodeURIComponent(deviceId)}`)
 }
 
 export interface InterfaceMetricSample {
@@ -164,6 +186,7 @@ export interface PortTrafficPoint extends ChartPoint {
   out_quality: string
 }
 export interface PortTrafficResult {
+  counter_scans?: Array<{metric_name: string; status: string; reason: string; checked_at: string}>
   summary: PortTrafficSummary
   points: PortTrafficPoint[]
   stats: { in: { average_bps: number | null; peak_bps: number | null; coverage_seconds: number; sample_count: number }; out: { average_bps: number | null; peak_bps: number | null; coverage_seconds: number; sample_count: number } }
@@ -196,6 +219,7 @@ export interface InterfaceEndpointScan {
   neighbor_count: number
 }
 export interface InterfaceEndpointResult {
+  wireless_aps?: Array<{ id: string; name: string | null; mac: string; controller_id: string; controller_name: string }>
   interface_id: string
   device_id: string
   if_index: number
@@ -204,6 +228,71 @@ export interface InterfaceEndpointResult {
   port_evidence: {neighbor_count:number;mac_count:number;likely_uplink:boolean}
   observed_at: string | null
 }
+
+export interface WirelessInventory {
+  enabled: boolean
+  device_enabled: boolean
+  scan_status: string | null
+  scan_reason: string | null
+  checked_at: string | null
+  last_success_at: string | null
+  aps: Array<{
+    id: string
+    mac: string
+    name: string | null
+    management_ip: string | null
+    state: string
+    clients: number | null
+    observed_at: string
+    candidates: Array<{
+      device_id: string; interface_id: string; device_name: string; interface_name: string
+      sources: string[]; observed_at: string | null
+    }>
+  }>
+}
+
+export interface ProbeResult {
+  id: string
+  checked_at: string
+  status: string
+  reason: string
+  duration_ms: number
+  details: {status_code?: number; sent?: number; received?: number; loss_percent?: number; avg_rtt_ms?: number}
+}
+export interface ProbeTarget {
+  id: string
+  name: string
+  kind: 'http' | 'icmp'
+  target: string
+  agent_id: string
+  enabled: boolean
+  status: string
+  checked_at: string | null
+  reason: string | null
+}
+export interface ProbeConfig {
+  name: string; kind: 'http' | 'icmp'; target: string
+  interval_seconds: number; timeout_seconds: number; expected_status: number
+}
+const probeAction = (path: string, method: string, body?: object) => request('/api/probes' + path, {
+  method, ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {})
+})
+export const listProbes = () => request<ProbeTarget[]>('/api/probes')
+export const listProbeResults = (id: string) => request<ProbeResult[]>(`/api/probes/${id}/results`)
+export const createProbe = (config: ProbeConfig) => probeAction('', 'POST', config)
+export const enableProbe = (id: string, enabled: boolean) => probeAction(`/${id}`, 'PATCH', {enabled})
+export const enqueueProbe = (id: string) => probeAction(`/${id}/run`, 'POST')
+
+export const getWirelessInventory = (id: string): Promise<WirelessInventory> =>
+  request(`/api/wireless/controllers/${encodeURIComponent(id)}/aps`)
+export const setWirelessController = (id: string, enabled: boolean): Promise<unknown> =>
+  request(`/api/wireless/controllers/${encodeURIComponent(id)}`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled })
+  })
+export const bindWirelessPort = (id: string, interfaceId: string | null): Promise<unknown> =>
+  request(`/api/wireless/aps/${encodeURIComponent(id)}/port`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ interface_id: interfaceId })
+  })
 export function getPort(id: string, deviceId: string, signal?: AbortSignal): Promise<DeviceInterface> {
   return request(`/api/interfaces/${id}${querySuffix({deviceId})}`,{signal})
 }
@@ -442,6 +531,7 @@ export interface TopologyEndpointItem {
 }
 
 export interface TopologyNodeEndpoints {
+  wireless_aps?: Array<{id: string; name: string | null; mac: string; interface_id: string; interface_name: string}>
   device_id: string | null
   device_name: string | null
   summary: TopologyEndpointSummary
@@ -733,6 +823,18 @@ export async function updateAlertRule(id: string, payload: Partial<AlertRule>): 
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload)
   })
+}
+
+export interface AlertExplanation {
+  trigger_evidence: Record<string, unknown> | null
+  value_text: string | null
+  resolution_source: string | null
+  decisions: Array<{event_phase: string; channel: string; reason: string}>
+  deliveries: Array<{event_phase: string | null; channel: string; target: string; status: string; retry_count: number; error: string | null; sent_at: string | null}>
+}
+
+export function getAlertExplanation(id: string): Promise<AlertExplanation> {
+  return request(`/api/alerts/events/${encodeURIComponent(id)}/explanation`)
 }
 
 export async function listAlertEvents(params: Record<string, string | number> = {}): Promise<AlertEvent[]> {

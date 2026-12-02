@@ -158,7 +158,12 @@ export async function readTopologyNodeEndpoints(db, mapId, nodeId) {
   summary.checked_at = fdbScan?.checked_at || null
   summary.fdb_protocol = fdbScan?.protocol || null
 
-  return { device_id: node.device_id, device_name: node.device_name, summary, items, scans }
+  const bound = await db.query(`
+    select a.id,a.name,a.mac,i.id as interface_id,
+      coalesce(nullif(i.if_name,''),nullif(i.if_descr,''),i.if_index::text) as interface_name
+    from device_interfaces i join wireless_aps a on a.interface_id=i.id
+    where i.device_id=$1 order by i.if_index,a.name,a.mac`, [node.device_id])
+  return { device_id: node.device_id, device_name: node.device_name, summary, items, scans, wireless_aps: bound.rows }
 }
 
 export function emptyEndpointSummary(dataStatus) {

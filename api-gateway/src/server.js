@@ -16,6 +16,8 @@ import { metricRoutes } from './routes/metrics.js'
 import { systemRoutes } from './routes/system.js'
 import { syslogRoutes } from './routes/syslog.js'
 import { topologyRoutes } from './routes/topology.js'
+import { wirelessRoutes } from './routes/wireless.js'
+import { probeRoutes } from './routes/probes.js'
 
 const app = Fastify({
   logger: true
@@ -76,6 +78,8 @@ await app.register(metricRoutes, { prefix: '/api/metrics' })
 await app.register(systemRoutes, { prefix: '/api/system' })
 await app.register(syslogRoutes, { prefix: '/api/syslog' })
 await app.register(topologyRoutes, { prefix: '/api/topology' })
+await app.register(wirelessRoutes, { prefix: '/api/wireless' })
+await app.register(probeRoutes, { prefix: '/api/probes' })
 
 const port = Number(app.config.PORT)
 const host = app.config.HOST

@@ -154,6 +154,23 @@ export async function alertRoutes(app) {
     return result.rows
   })
 
+  app.get('/events/:id/explanation', async (request, reply) => {
+    const { id } = request.params
+    if (!/^[1-9]\d{0,18}$/.test(id) || BigInt(id) > 9223372036854775807n) {
+      return reply.code(400).send({ message: '无效告警 ID' })
+    }
+    const event = await app.db.query(
+      'select trigger_evidence, value_text, resolution_source from alert_events where id=$1', [id])
+    if (!event.rows.length) return reply.code(404).send({ message: '告警不存在' })
+    const [decisions, deliveries] = await Promise.all([
+      app.db.query(`select event_phase, channel, reason from alert_notification_decisions
+        where event_id=$1 order by event_phase, channel`, [id]),
+      app.db.query(`select event_phase, channel, target, status, retry_count, error, sent_at
+        from alert_notifications where event_id=$1 order by created_at desc`, [id])
+    ])
+    return { ...event.rows[0], decisions: decisions.rows, deliveries: deliveries.rows }
+  })
+
   app.get('/notifications', async (request) => {
     const status = request.query.status
     const eventId = request.query.eventId

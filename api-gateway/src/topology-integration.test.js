@@ -65,6 +65,13 @@ test(
         p3 = await addPort(a, 3),
         p4 = await addPort(b, 4),
         p5 = await addPort(a, 9)
+      await query(
+        `insert into interface_metric_samples(device_id,interface_id,metric_id,value_text,created_at)
+          select i.device_id,i.id,m.id,'1',now()
+          from device_interfaces i cross join metric_definitions m
+          where i.id=any($1::bigint[]) and m.name in ('ifOperStatus','ifAdminStatus')`,
+        [[p1.id, p2.id, p3.id, p4.id, p5.id]],
+      )
       const addNeighbor = async (local, remote, lp, rp, protocol = 'lldp', name) =>
         (
           await query(

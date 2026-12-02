@@ -6,8 +6,8 @@ import type { EChartsOption } from 'echarts'
 import EChartCard from '../components/EChartCard.vue'
 import MetricCard from '../components/MetricCard.vue'
 import { Download, Upload, TrendCharts, Connection, Monitor } from '@element-plus/icons-vue'
-import { getPort, getPortTraffic, getPortSummary, getPortEndpoints, requestTopologyScan, listInterfaces, listAlertEvents, savePortNote, type DeviceInterface, type PortTrafficResult, type PortTrafficSummary, type AlertEvent, type InterfaceEndpointResult } from '../services/api'
-import { formatRate, localTime, dataStatusNames, qualityNames } from '../services/traffic-format'
+import { setPortNotificationFollow, getPort, getPortTraffic, getPortSummary, getPortEndpoints, requestTopologyScan, listInterfaces, listAlertEvents, savePortNote, type DeviceInterface, type PortTrafficResult, type PortTrafficSummary, type AlertEvent, type InterfaceEndpointResult } from '../services/api'
+import { formatRate, localTime, dataStatusNames, trafficDiagnostic } from '../services/traffic-format'
 import { usePortFavorites } from '../services/port-favorites'
 const route=useRoute(),router=useRouter()
 const deviceId=computed(()=>String(route.params.deviceId)),portId=computed(()=>String(route.params.interfaceId))
@@ -18,13 +18,27 @@ const endpointError=ref('')
 const endpointScanSubmitting=ref(false)
 const range=ref('1h'),custom=ref<[Date,Date]|null>(null),measure=ref('rate'),autoRefresh=ref(true),note=ref(''),saving=ref(false)
 const favorites=usePortFavorites()
+const savingNotificationFollow = ref(false)
+async function toggleNotificationFollow(): Promise<void> {
+  const current = port.value
+  if (!current) return
+  savingNotificationFollow.value = true
+  try {
+    const result = await setPortNotificationFollow(current.id, !current.notification_followed)
+    if (port.value?.id === current.id) port.value.notification_followed = result.notification_followed
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '保存通知关注失败')
+  } finally {
+    savingNotificationFollow.value = false
+  }
+}
 const favorite=computed(()=>favorites.ids.value.includes(portId.value))
 let controller:AbortController|null=null,sequence=0,siblingSequence=0
 function toggleFavorite(){try{favorites.toggle(portId.value)}catch{ElMessage.error('无法保存关注端口，请检查浏览器存储设置')}}
 const name=computed(()=>port.value?.if_name||port.value?.if_descr||`ifIndex ${port.value?.if_index??''}`)
 const admin=computed(()=>port.value?.admin_status==='1'?'启用':port.value?.admin_status==='2'?'管理关闭':'未知')
 const oper=computed(()=>port.value?.oper_status==='1'?'UP':port.value?.oper_status==='2'?'DOWN':'UNKNOWN')
-const dataHint=computed(()=>summary.value?.data_status==='stale'?'最后流量样本已超过 3 分钟，当前速率不再显示历史值':`${dataStatusNames[summary.value?.data_status||'no_data']}：入方向 ${qualityNames[summary.value?.in_quality||'insufficient']}；出方向 ${qualityNames[summary.value?.out_quality||'insufficient']}`)
+const dataHint = computed(() => trafficDiagnostic(traffic.value ?? undefined) || '等待端口采样')
 const usage=(v:number|null|undefined)=>v==null?'利用率未知':`利用率 ${v.toFixed(2)}%`
 const errorCounters=computed(()=>['ifInErrors','ifOutErrors','ifInDiscards','ifOutDiscards'].map((key,i)=>{
  const sample=port.value?.error_counters?.find(c=>c.name===key)
@@ -66,10 +80,14 @@ onUnmounted(()=>{sequence++;siblingSequence++;controller?.abort();clearInterval(
   <div class="page-toolbar"><div><el-button link @click="router.push(`/devices/${deviceId}`)">← 返回设备详情</el-button><h2 class="page-title">{{name}} · 端口流量</h2><p class="page-subtitle">{{port?.device_name}} · {{port?.device_host}} · 入 / 出方向相对本设备</p></div><div class="toolbar-actions"><el-button @click="toggleFavorite">{{favorite?'★ 已关注':'☆ 关注端口'}}</el-button><el-switch v-model="autoRefresh" active-text="每 60 秒刷新" /><el-button type="primary" @click="load">刷新</el-button></div></div>
   <el-alert v-if="error" :title="error" type="error" :closable="false" />
   <template v-if="port">
-   <el-card class="page-card"><div class="port-identity"><el-select :model-value="portId" filterable placeholder="切换端口" @change="changePort"><el-option v-for="p in siblings" :key="p.id" :value="String(p.id)" :label="`${p.if_name||p.if_descr} · ${p.user_note||p.if_alias||''}`" /></el-select><el-tag :type="oper==='UP'?'success':oper==='DOWN'?'danger':'info'">{{oper}}</el-tag><span>管理状态：{{admin}}</span><span>端口速率：{{formatRate(Number(port.speed_bps)||null)}}</span><el-tag :type="summary?.data_status==='fresh'?'success':'warning'">{{dataStatusNames[summary?.data_status||'no_data']}}</el-tag></div><div class="port-note"><span>业务备注</span><el-input v-model="note" maxlength="200" placeholder="例如 办公区上联；独立于设备 SNMP 备注" /><el-button :loading="saving" @click="saveNote">保存</el-button></div><p class="port-meta">设备备注：{{port.if_alias||'—'}} · 最后流量采样：{{localTime(summary?.sampled_at)}} · 实际采样间隔：{{summary?.sample_interval_seconds?`${summary.sample_interval_seconds.toFixed(0)} 秒`:'—'}}</p></el-card>
+   <el-card class="page-card"><div class="port-identity"><el-select :model-value="portId" filterable placeholder="切换端口" @change="changePort"><el-option v-for="p in siblings" :key="p.id" :value="String(p.id)" :label="`${p.if_name||p.if_descr} · ${p.user_note||p.if_alias||''}`" /></el-select><el-tag :type="oper==='UP'?'success':oper==='DOWN'?'danger':'info'">{{oper}}</el-tag><span>管理状态：{{admin}}</span><span>端口速率：{{formatRate(Number(port.speed_bps)||null)}}</span><el-tag :type="summary?.data_status==='fresh'?'success':'warning'">{{dataStatusNames[summary?.data_status||'no_data']}}</el-tag></div><div class="port-note"><el-button :loading="savingNotificationFollow" @click="toggleNotificationFollow">{{ port.notification_followed ? '已关注 Down 通知' : '关注 Down 通知' }}</el-button></div><div class="port-note"><span>业务备注</span><el-input v-model="note" maxlength="200" placeholder="例如 办公区上联；独立于设备 SNMP 备注" /><el-button :loading="saving" @click="saveNote">保存</el-button></div><p class="port-meta">设备备注：{{port.if_alias||'—'}} · 最后流量采样：{{localTime(summary?.sampled_at)}} · 实际采样间隔：{{summary?.sample_interval_seconds?`${summary.sample_interval_seconds.toFixed(0)} 秒`:'—'}}</p></el-card>
    <el-card class="page-card dashboard-row endpoint-card">
     <template #header><div class="endpoint-heading"><span><el-icon><Connection /></el-icon>此端口下游学习到的终端</span><div class="endpoint-tags"><el-tag v-if="endpoints?.port_evidence?.likely_uplink" size="small" type="warning">可能是上联口</el-tag><el-tag size="small" type="info">基于 SNMP 观测</el-tag><el-button size="small" :loading="endpointScanSubmitting" @click="scanEndpoints">立即采集</el-button></div></div></template>
     <p v-if="endpoints?.port_evidence" class="port-meta endpoint-meta">FDB MAC {{endpoints.port_evidence.mac_count}} 个 · 当前 LLDP/CDP 邻居 {{endpoints.port_evidence.neighbor_count}} 个<span v-if="endpoints.port_evidence.likely_uplink"> · 聚合的下游终端可能实际位于更下层交换机端口</span></p>
+    <div v-if="endpoints?.wireless_aps?.length">
+      已确认接入的 AP
+      <el-button v-for="ap in endpoints.wireless_aps" :key="ap.id" type="primary" link @click="router.push(`/devices/${ap.controller_id}`)">{{ ap.name || ap.mac }} · {{ ap.controller_name }}</el-button>
+    </div>
     <el-alert v-if="endpointError" class="endpoint-alert" type="error" :closable="false" :title="`端口终端信息读取失败：${endpointError}`" />
     <el-alert type="info" :closable="false" title="IP 由网关 ARP 与交换机 MAC 表按 VLAN/MAC 关联推导；上联口可能显示下游多台设备，不代表终端直接插在此端口。当前支持 IPv4 ARP 关联。" />
     <div v-if="endpoints?.scans?.length" class="endpoint-scan-status">

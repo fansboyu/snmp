@@ -7,6 +7,7 @@ export async function metricRoutes(app) {
     }
     const result = await app.db.query(`
       select s.device_id,d.name as device_name,s.metric_id,s.metric_name,s.oid,s.status,s.reason,s.item_count,
+        coalesce(s.read_count,s.item_count) as read_count,s.saved_count,s.last_valid_sample_at,
         s.checked_at,s.last_success_at
       from snmp_metric_scans s join devices d on d.id=s.device_id
       where ($1::bigint is null or s.device_id=$1)

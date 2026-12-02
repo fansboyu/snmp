@@ -20,6 +20,7 @@ test('port endpoint API correlates MAC and IPv4 observations with explicit confi
     await pool.query(`
       create table devices (id bigint primary key, name text, host text, group_id bigint);
       create table device_groups (id bigint primary key, name text);
+      create table wireless_aps (id bigint primary key, controller_id bigint, interface_id bigint, name text, mac text);
       create table device_interfaces (
         id bigint primary key, device_id bigint, if_index integer, if_name text, if_descr text,
         admin_status text, oper_status text

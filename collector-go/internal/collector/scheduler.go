@@ -67,6 +67,15 @@ func (engine *Engine) Run(ctx context.Context) error {
 		engine.WorkerCount = 16
 	}
 	log.Printf("scheduler started: workers=%d interval=%s device_budget=%s neighbors=%s neighbor_budget=%s", engine.WorkerCount, engine.Interval, engine.DeviceTimeout, engine.NeighborInterval, engine.NeighborTimeout)
+	if store, ok := engine.Store.(wirelessStore); ok {
+		wirelessCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			engine.runWireless(wirelessCtx, store)
+		}()
+		defer func() { cancel(); <-done }()
+	}
 	return engine.runScheduler(ctx, engine.runCollectionJob)
 }
 
@@ -368,7 +377,7 @@ func (engine *Engine) runCollectionJob(job collectionJob) bool {
 	// A slow walk may leave useful partial samples, which can still be saved.
 	networkBudget := engine.DeviceTimeout - min(5*time.Second, engine.DeviceTimeout/5)
 	networkCtx, stopNetwork := context.WithTimeout(job.ctx, networkBudget)
-	samples, interfaces := engine.collectDevice(networkCtx, job.device, metrics)
+	samples, interfaces, scans := engine.collectDevice(networkCtx, job.device, metrics)
 	networkComplete := networkCtx.Err() == nil
 	stopNetwork()
 	// The total budget covers network, persistence and alert evaluation. Expired
@@ -376,19 +385,8 @@ func (engine *Engine) runCollectionJob(job collectionJob) bool {
 	if job.ctx.Err() != nil {
 		return false
 	}
-	success = networkComplete && len(samples)+len(interfaces) > 0
-	if len(samples) > 0 {
-		if err := engine.Store.SaveSamples(job.ctx, samples); err != nil {
-			log.Printf("save device=%d failed: %v", job.device.ID, err)
-			success = false
-		}
-	}
-	if len(interfaces) > 0 {
-		if err := engine.Store.SaveInterfaceSamples(job.ctx, interfaces); err != nil {
-			log.Printf("save interfaces device=%d failed: %v", job.device.ID, err)
-			success = false
-		}
-	}
+	saved := engine.persistMetricCollection(job.ctx, samples, interfaces, scans)
+	success = networkComplete && saved
 	if err := engine.evaluateAlerts(job.ctx, job.device, samples, interfaces); err != nil {
 		log.Printf("evaluate alerts device=%d failed: %v", job.device.ID, err)
 	}
@@ -397,6 +395,62 @@ func (engine *Engine) runCollectionJob(job collectionJob) bool {
 	}
 	if job.ctx.Err() != nil {
 		success = false
+	}
+	return success
+}
+
+// Both PostgreSQL sample batches are atomic. Attribute a batch result only to
+// the metrics present in that batch; a walk aggregate is one stored sample.
+func (engine Engine) persistMetricCollection(ctx context.Context, samples []MetricSample, interfaces []InterfaceMetricSample, scans []MetricScan) bool {
+	byMetric := make(map[int64]*MetricScan, len(scans))
+	for i := range scans {
+		byMetric[scans[i].MetricID] = &scans[i]
+	}
+	record := func(metricID int64, at time.Time, err error) {
+		scan := byMetric[metricID]
+		if scan == nil {
+			return
+		}
+		if err != nil {
+			scan.Status = "failed"
+			scan.Reason = "样本写入失败：" + err.Error()
+			return
+		}
+		scan.SavedCount++
+		if at.After(scan.LastValidSampleAt) {
+			scan.LastValidSampleAt = at
+		}
+	}
+	success := len(samples)+len(interfaces) > 0
+	if len(samples) > 0 {
+		err := engine.Store.SaveSamples(ctx, samples)
+		if err != nil {
+			log.Printf("save samples device=%d failed: %v", samples[0].DeviceID, err)
+			success = false
+		}
+		for _, s := range samples {
+			record(s.MetricID, s.CreatedAt, err)
+		}
+	}
+	if len(interfaces) > 0 {
+		err := engine.Store.SaveInterfaceSamples(ctx, interfaces)
+		if err != nil {
+			log.Printf("save interface samples device=%d failed: %v", interfaces[0].DeviceID, err)
+			success = false
+		}
+		for _, s := range interfaces {
+			record(s.MetricID, s.CreatedAt, err)
+		}
+	}
+	if len(scans) > 0 {
+		if store, ok := engine.Store.(interface {
+			SaveMetricScans(context.Context, []MetricScan) error
+		}); ok {
+			if err := store.SaveMetricScans(ctx, scans); err != nil {
+				log.Printf("save metric diagnostics device=%d: %v", scans[0].DeviceID, err)
+				return false
+			}
+		}
 	}
 	return success
 }

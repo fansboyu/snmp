@@ -6,7 +6,9 @@ import { ElMessage } from 'element-plus'
 import EChartCard from '../components/EChartCard.vue'
 import MetricCard from '../components/MetricCard.vue'
 import FollowedPortCard from '../components/FollowedPortCard.vue'
+import WirelessInventory from '../components/WirelessInventory.vue'
 import { StarFilled, Plus, Monitor, Connection, CircleCheckFilled, CircleCloseFilled } from '@element-plus/icons-vue'
+import { listSnmpMetricScans, type SnmpMetricScan } from '../services/api'
 import { usePortFavorites } from '../services/port-favorites'
 import { formatRate, localTime, dataStatusNames } from '../services/traffic-format'
 import {
@@ -50,6 +52,8 @@ const selectedPorts = ref<string[]>([])
 const selectablePorts = computed(() => interfaces.value.filter(port => `${interfaceLabel(port)} ${port.user_note || ''} ${port.if_alias || ''}`.toLowerCase().includes(pickerKeyword.value.toLowerCase())))
 const diagnosticPanels = ref<string[]>([])
 const diagnosticLoading = ref(false)
+const metricScans = ref<SnmpMetricScan[]>([])
+const scanLabels: Record<string, string> = {success: '正常', partial: '部分失败', failed: '失败', empty: '空结果', unsupported: '不可读'}
 let dataSequence = 0
 let trafficSequence = 0
 let diagnosticSequence = 0
@@ -183,13 +187,15 @@ async function loadDiagnostics(): Promise<void> {
   const id = deviceId.value
   diagnosticLoading.value = true
   try {
-    const [trend, latest] = await Promise.all([
+    const [trend, latest, scans] = await Promise.all([
       getCollectionTrendChart({ deviceId: id, range: '1h' }),
-      listMetricSamples({ deviceId: id, limit: 8 })
+      listMetricSamples({ deviceId: id, limit: 8 }),
+      listSnmpMetricScans(id)
     ])
     if (disposed || sequence !== diagnosticSequence || id !== deviceId.value) return
     trendSeries.value = trend
     samples.value = latest
+    metricScans.value = scans
   } catch (error) {
     if (!disposed && sequence === diagnosticSequence) ElMessage.error(error instanceof Error ? error.message : '加载采集诊断失败')
   } finally { if (sequence === diagnosticSequence) diagnosticLoading.value = false }
@@ -230,6 +236,7 @@ watch(deviceId, () => {
   device.value = null
   followedTraffic.value = {}
   diagnosticSequence++
+  metricScans.value = []
   trendSeries.value = []
   samples.value = []
   interfacePage.value = 1
@@ -330,6 +337,16 @@ onBeforeUnmount(() => {
     <el-collapse v-model="diagnosticPanels" class="device-diagnostics dashboard-row">
       <el-collapse-item title="采集诊断 / 样本趋势与最新采集数据" name="collection">
        <div v-if="diagnosticPanels.includes('collection')" v-loading="diagnosticLoading">
+        <el-card class="page-card" shadow="never">
+          <template #header>SNMP 指标诊断</template>
+          <el-table :data="metricScans" empty-text="暂无采集诊断记录">
+            <el-table-column prop="metric_name" label="指标" min-width="150" />
+            <el-table-column label="结果" width="100"><template #default="{row}">{{ scanLabels[row.status] || row.status }}</template></el-table-column>
+            <el-table-column label="读取 / 保存" width="115"><template #default="{row}">{{ row.read_count ?? '—' }} / {{ row.saved_count ?? '—' }}</template></el-table-column>
+            <el-table-column prop="reason" label="原因" min-width="200" show-overflow-tooltip />
+            <el-table-column label="最后保存时间" width="185"><template #default="{row}">{{ localTime(row.last_valid_sample_at) }}</template></el-table-column>
+          </el-table>
+        </el-card>
         <EChartCard title="采集样本趋势" description="当前设备每 5 分钟样本写入量" :options="trendChartOptions" />
         <el-card class="page-card" shadow="never">
       <template #header>最新采集数据</template>
@@ -342,6 +359,9 @@ onBeforeUnmount(() => {
       </el-table>
         </el-card>
        </div>
+      </el-collapse-item>
+      <el-collapse-item title="无线控制器 / 受管 AP" name="wireless">
+        <WirelessInventory v-if="diagnosticPanels.includes('wireless')" :device-id="deviceId" />
       </el-collapse-item>
     </el-collapse>
 

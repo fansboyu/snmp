@@ -1,0 +1,14 @@
+FROM golang:1.27.1-alpine3.24 AS build
+WORKDIR /app
+ENV GOPROXY="https://proxy.golang.org|https://goproxy.cn|direct"
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN go build -trimpath -ldflags="-s -w" -o /bin/probe-worker ./cmd/probe-worker
+
+FROM alpine:3.24.2
+RUN apk add --no-cache ca-certificates libcap && adduser -D -H appuser
+COPY --from=build /bin/probe-worker /bin/probe-worker
+RUN setcap cap_net_raw+ep /bin/probe-worker
+USER appuser
+ENTRYPOINT ["/bin/probe-worker"]

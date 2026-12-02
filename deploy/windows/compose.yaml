@@ -232,6 +232,29 @@ services:
         max-size: 10m
         max-file: '3'
     platform: linux/amd64
+  probe-worker:
+    image: netlooker/probe-worker:${IMAGE_VERSION:?Run install.ps1 first}
+    pull_policy: never
+    platform: linux/amd64
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+    restart: unless-stopped
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    environment:
+      PROBE_ALLOWED_CIDRS: ${PROBE_ALLOWED_CIDRS:-}
+      DATABASE_URL: postgres://snmp:${POSTGRES_PASSWORD:?Run install.ps1 first}@postgres:5432/snmp_monitor?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
+    networks:
+      - snmp-monitor-net
+
   web-vue3:
     ports:
     - ${HOST_BIND:-0.0.0.0}:${WEB_PORT:-15173}:80

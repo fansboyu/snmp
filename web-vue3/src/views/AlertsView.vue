@@ -10,6 +10,8 @@ const router = useRouter()
 import {
   createAlertRule,
   getAlertSummary,
+  getAlertExplanation,
+  type AlertExplanation,
   listAlertEvents,
   listAlertNotifications,
   listAlertRules,
@@ -32,6 +34,33 @@ const notifications = ref<AlertNotification[]>([])
 const eventStatus = ref<'active' | 'resolved' | ''>('active')
 const notificationStatus = ref<'all' | 'pending' | 'sending' | 'sent' | 'failed'>('all')
 const resolvingId = ref('')
+const explainedEvent = ref<AlertEvent>()
+const explanation = ref<AlertExplanation>()
+const explanationVisible = ref(false)
+const explanationLoading = ref(false)
+const explanationError = ref('')
+let explanationSequence = 0
+const phaseName = (phase: string | null) => phase === 'triggered' ? '触发' : phase === 'resolved' ? '恢复' : '旧记录'
+const decisionNames: Record<string, string> = {
+  port_not_followed: '端口未关注 Down 通知', disabled: '渠道已停用', unconfigured: '渠道未配置', no_targets: '未配置接收人',
+  resolved_disabled: '未启用恢复通知', config_error: '读取渠道配置失败', queued: '符合策略，已进入发送队列'
+}
+async function openExplanation(event: AlertEvent): Promise<void> {
+  const sequence = ++explanationSequence
+  explainedEvent.value = event
+  explanation.value = undefined
+  explanationError.value = ''
+  explanationVisible.value = true
+  explanationLoading.value = true
+  try {
+    const result = await getAlertExplanation(event.id)
+    if (sequence === explanationSequence) explanation.value = result
+  } catch (error) {
+    if (sequence === explanationSequence) explanationError.value = error instanceof Error ? error.message : '加载失败'
+  } finally {
+    if (sequence === explanationSequence) explanationLoading.value = false
+  }
+}
 const retryingNotificationId = ref('')
 const testingEmail = ref(false)
 const testingWeCom = ref(false)
@@ -221,8 +250,9 @@ onMounted(loadData)
         </el-table-column>
         <el-table-column prop="message" label="详情" min-width="260" show-overflow-tooltip />
         <el-table-column prop="last_seen_at" label="最近触发" width="220" />
-        <el-table-column label="操作" width="120" fixed="right">
+        <el-table-column label="操作" width="155" fixed="right">
           <template #default="{ row }">
+            <el-button type="primary" link @click="openExplanation(row)">查看依据</el-button>
             <el-button
               v-if="row.status === 'active'"
               type="success"
@@ -232,7 +262,6 @@ onMounted(loadData)
             >
               手动关闭
             </el-button>
-            <span v-else>-</span>
           </template>
         </el-table-column>
       </el-table>
@@ -374,4 +403,38 @@ onMounted(loadData)
     <EmailConfigDialog v-model="emailConfigVisible" @tested="loadData" />
     <WeComConfigDialog v-model="weComConfigVisible" @tested="loadData" />
   </div>
+  <el-drawer v-model="explanationVisible" title="告警触发与通知记录" size="min(680px, 100%)">
+    <div v-loading="explanationLoading" style="min-height: 80px">
+      <el-alert v-if="explanationError" :title="explanationError" type="error" :closable="false" />
+      <template v-if="explanation">
+        <h3>{{ explainedEvent?.title }}</h3>
+        <p>{{ explanation.trigger_evidence?.message || explainedEvent?.message }}</p>
+        <p v-if="explanation.trigger_evidence">
+          {{ explanation.trigger_evidence.rule_name }} · {{ explanation.trigger_evidence.condition }}
+          · 持续 {{ explanation.trigger_evidence.duration_seconds }} 秒 · 触发值 {{ explanation.trigger_evidence.value }}
+        </p>
+        <p v-else>该事件没有保存触发规则快照。</p>
+        <h4>通知决策</h4>
+        <ul v-if="explanation.decisions.length">
+          <li v-for="row in explanation.decisions" :key="row.event_phase + row.channel">
+            {{ phaseName(row.event_phase) }} · {{ notificationChannelName(row.channel) }} · {{ decisionNames[row.reason] || row.reason }}
+          </li>
+        </ul>
+        <p v-else>没有保存通知决策。旧告警可查看下方实际投递记录。</p>
+        <p v-if="explanation.resolution_source === 'manual'">手动关闭不发送恢复通知。</p>
+        <h4>实际投递</h4>
+        <el-table :data="explanation.deliveries" empty-text="暂无投递记录">
+          <el-table-column label="阶段" width="80"><template #default="{ row }">{{ phaseName(row.event_phase) }}</template></el-table-column>
+          <el-table-column label="渠道" width="105"><template #default="{ row }">{{ notificationChannelName(row.channel) }}</template></el-table-column>
+          <el-table-column prop="target" label="接收人" min-width="120" show-overflow-tooltip />
+          <el-table-column label="投递结果" min-width="170"><template #default="{ row }">
+            {{ ({ pending: '待发送', sending: '发送中', sent: '已发送', failed: '失败' } as Record<string, string>)[row.status] || row.status }}
+            · 重试 {{ row.retry_count }} 次
+            <div v-if="row.error">{{ row.error }}</div>
+            <div v-if="row.sent_at">{{ new Date(row.sent_at).toLocaleString() }}</div>
+          </template></el-table-column>
+        </el-table>
+      </template>
+    </div>
+  </el-drawer>
 </template>

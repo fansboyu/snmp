@@ -48,15 +48,17 @@ type MetricSample struct {
 }
 
 type MetricScan struct {
-	DeviceID      int64
-	MetricID      int64
-	Name          string
-	OID           string
-	Status        string
-	Reason        string
-	ItemCount     int
-	CheckedAt     time.Time
-	LastSuccessAt time.Time
+	DeviceID          int64
+	MetricID          int64
+	Name              string
+	OID               string
+	Status            string
+	Reason            string
+	ReadCount         int
+	SavedCount        int
+	LastValidSampleAt time.Time
+	CheckedAt         time.Time
+	LastSuccessAt     time.Time
 }
 
 type InterfaceInfo struct {
@@ -115,6 +117,8 @@ type AlertRule struct {
 }
 
 type AlertEvent struct {
+	Rule        AlertRule
+	Condition   string
 	ID          int64
 	RuleID      int64
 	DeviceID    int64

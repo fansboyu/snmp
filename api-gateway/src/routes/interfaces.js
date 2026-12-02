@@ -64,12 +64,17 @@ export async function interfaceRoutes(app) {
       (select count(*)::integer from device_neighbors n where n.device_id=$1 and n.local_if_index=$2 and not n.stale and n.last_seen_at>now()-interval '20 minutes') as neighbor_count,
       (select count(distinct mac_address)::integer from switch_mac_observations f where f.device_id=$1 and f.if_index=$2 and f.active and f.observed_at>now()-interval '30 minutes') as mac_count`, [iface.device_id, iface.if_index])
     const portEvidence = evidence.rows[0] || { neighbor_count: 0, mac_count: 0 }
+    const wireless = await app.db.query(`
+      select a.id, a.name, a.mac, d.id as controller_id, d.name as controller_name
+      from wireless_aps a join devices d on d.id=a.controller_id
+      where a.interface_id=$1 order by a.name nulls last,a.mac`, [iface.id])
     return {
       interface_id: iface.id,
       device_id: iface.device_id,
       if_index: iface.if_index,
       items,
       scans: scans.rows,
+      wireless_aps: wireless.rows,
       port_evidence: {
         ...portEvidence,
         likely_uplink: Number(portEvidence.neighbor_count) > 0 || Number(portEvidence.mac_count) >= 20
@@ -96,7 +101,23 @@ export async function interfaceRoutes(app) {
     const window=trafficWindow(request.query)
     const rows=await loadTrafficRows(app.db,[iface.id],window)
     const result=buildTraffic(rows,iface,window)
-    return { ...result, points:downsample(result.points), start:new Date(window.start),end:new Date(window.end),resolution:'采样区间平均速率；超过 600 点按时长降采样' }
+    const diagnostics = await app.db.query(
+      `select metric_name, status, reason, checked_at from snmp_metric_scans
+       where device_id=$1 and metric_name in ('ifHCInOctets','ifHCOutOctets','ifInOctets','ifOutOctets')
+       order by metric_name`, [iface.device_id])
+    return { ...result, counter_scans: diagnostics.rows, points:downsample(result.points), start:new Date(window.start),end:new Date(window.end),resolution:'采样区间平均速率；超过 600 点按时长降采样' }
+  })
+  app.patch('/:id/notification-follow', { schema: { body: {
+    type: 'object', required: ['followed'], additionalProperties: false,
+    properties: { followed: { type: 'boolean' } }
+  } } }, async (request, reply) => {
+    const iface = await getInterface(request, reply)
+    if (!iface) return
+    const result = await app.db.query(
+      'update device_interfaces set notification_followed=$2 where id=$1 returning notification_followed',
+      [iface.id, request.body.followed])
+    if (!result.rows.length) return reply.code(404).send({ message: '端口不存在' })
+    return result.rows[0]
   })
   app.patch('/:id/note', {schema:{body:{type:'object',required:['user_note'],additionalProperties:false,properties:{user_note:{type:'string',maxLength:200}}}}},async(request,reply)=>{
     const iface=await getInterface(request,reply);if(!iface)return

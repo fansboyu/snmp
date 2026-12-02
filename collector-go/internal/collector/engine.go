@@ -27,7 +27,8 @@ type Store interface {
 	ListAlertRules(context.Context) ([]AlertRule, error)
 	UpsertAlertEvent(context.Context, AlertEvent) (int64, bool, error)
 	ResolveAlertEvent(context.Context, int64, int64, int64, string) (*AlertEvent, error)
-	CreateAlertNotification(context.Context, AlertNotification) error
+	InterfaceNotificationFollowed(context.Context, int64) (bool, error)
+	RecordNotificationDecision(context.Context, int64, string, string, string, []AlertNotification) error
 	CleanupOldData(context.Context, RetentionPolicy) (CleanupStats, error)
 	RollupSamples(context.Context, RollupPolicy) (RollupStats, error)
 }
@@ -96,7 +97,7 @@ func (engine Engine) rollupSamples(ctx context.Context) {
 	}
 }
 
-func (engine Engine) collectDevice(ctx context.Context, device Device, metrics []MetricDefinition) ([]MetricSample, []InterfaceMetricSample) {
+func (engine Engine) collectDevice(ctx context.Context, device Device, metrics []MetricDefinition) ([]MetricSample, []InterfaceMetricSample, []MetricScan) {
 	scalarMetrics := make([]MetricDefinition, 0, len(metrics))
 	walkMetrics := make([]MetricDefinition, 0, len(metrics))
 	interfaceMetrics := make([]MetricDefinition, 0, len(metrics))
@@ -115,15 +116,13 @@ func (engine Engine) collectDevice(ctx context.Context, device Device, metrics [
 	client.Context = ctx
 	if err := client.Connect(); err != nil {
 		log.Printf("connect %s failed: %v", device.Host, err)
-		engine.recordMetricFailure(ctx, device, metrics, err)
-		return nil, nil
+		return nil, nil, failedMetricScans(device, metrics, err)
 	}
 	defer client.Conn.Close()
 	// Unreachable devices should not spend a full cycle walking every interface column.
 	if _, err := client.Get([]string{".1.3.6.1.2.1.1.2.0"}); err != nil {
 		log.Printf("probe %s failed: %v", device.Host, err)
-		engine.recordMetricFailure(ctx, device, metrics, err)
-		return nil, nil
+		return nil, nil, failedMetricScans(device, metrics, err)
 	}
 
 	samples, scans := engine.collectScalarMetrics(device, client, scalarMetrics)
@@ -132,23 +131,10 @@ func (engine Engine) collectDevice(ctx context.Context, device Device, metrics [
 	scans = append(scans, walkScans...)
 	interfaceSamples, interfaceScans := engine.collectInterfaceMetrics(ctx, device, client, interfaceMetrics)
 	scans = append(scans, interfaceScans...)
-	if store, ok := engine.Store.(interface {
-		SaveMetricScans(context.Context, []MetricScan) error
-	}); ok && len(scans) > 0 {
-		if err := store.SaveMetricScans(ctx, scans); err != nil {
-			log.Printf("save SNMP metric scan status device=%s failed: %v", device.Host, err)
-		}
-	}
-	return samples, interfaceSamples
+	return samples, interfaceSamples, scans
 }
 
-func (engine Engine) recordMetricFailure(ctx context.Context, device Device, metrics []MetricDefinition, cause error) {
-	store, ok := engine.Store.(interface {
-		SaveMetricScans(context.Context, []MetricScan) error
-	})
-	if !ok || len(metrics) == 0 {
-		return
-	}
+func failedMetricScans(device Device, metrics []MetricDefinition, cause error) []MetricScan {
 	now := time.Now().UTC()
 	message := "SNMP 设备探测失败"
 	if cause != nil {
@@ -156,11 +142,13 @@ func (engine Engine) recordMetricFailure(ctx context.Context, device Device, met
 	}
 	scans := make([]MetricScan, 0, len(metrics))
 	for _, metric := range metrics {
-		scans = append(scans, MetricScan{DeviceID: device.ID, MetricID: metric.ID, Name: metric.Name, OID: metric.TableOID, Status: "failed", Reason: message, CheckedAt: now})
+		oid := metric.TableOID
+		if oid == "" {
+			oid = metric.OID
+		}
+		scans = append(scans, MetricScan{DeviceID: device.ID, MetricID: metric.ID, Name: metric.Name, OID: oid, Status: "failed", Reason: message, CheckedAt: now})
 	}
-	if err := store.SaveMetricScans(ctx, scans); err != nil {
-		log.Printf("save SNMP probe failure device=%s failed: %v", device.Host, err)
-	}
+	return scans
 }
 
 func (engine Engine) collectScalarMetrics(device Device, client *gosnmp.GoSNMP, metrics []MetricDefinition) ([]MetricSample, []MetricScan) {
@@ -206,7 +194,7 @@ func (engine Engine) collectScalarMetrics(device Device, client *gosnmp.GoSNMP, 
 			Value:      scaledSNMPValueText(metric, variable.Value),
 			CreatedAt:  now,
 		})
-		scans = append(scans, MetricScan{DeviceID: device.ID, MetricID: metric.ID, Name: metric.Name, OID: metric.OID, Status: "success", Reason: "GET 成功", ItemCount: 1, CheckedAt: now, LastSuccessAt: now})
+		scans = append(scans, MetricScan{DeviceID: device.ID, MetricID: metric.ID, Name: metric.Name, OID: metric.OID, Status: "success", Reason: "GET 成功", ReadCount: 1, CheckedAt: now, LastSuccessAt: now})
 		seen[metric.ID] = true
 	}
 	for _, metric := range metrics {
@@ -217,7 +205,12 @@ func (engine Engine) collectScalarMetrics(device Device, client *gosnmp.GoSNMP, 
 	return samples, scans
 }
 
-func (engine Engine) collectWalkMetrics(device Device, client *gosnmp.GoSNMP, metrics []MetricDefinition) ([]MetricSample, []MetricScan) {
+type metricWalker interface {
+	BulkWalk(string, gosnmp.WalkFunc) error
+	Walk(string, gosnmp.WalkFunc) error
+}
+
+func (engine Engine) collectWalkMetrics(device Device, client metricWalker, metrics []MetricDefinition) ([]MetricSample, []MetricScan) {
 	if len(metrics) == 0 {
 		return nil, nil
 	}
@@ -231,11 +224,13 @@ func (engine Engine) collectWalkMetrics(device Device, client *gosnmp.GoSNMP, me
 			tableOID = metric.OID
 		}
 
+		readCount := 0
 		values := make([]float64, 0)
 		walkFn := func(variable gosnmp.SnmpPDU) error {
 			if variable.Type == gosnmp.NoSuchObject || variable.Type == gosnmp.NoSuchInstance || variable.Type == gosnmp.EndOfMibView {
 				return nil
 			}
+			readCount++
 			value, ok := snmpNumericValue(variable.Value)
 			if !ok {
 				return nil
@@ -247,20 +242,30 @@ func (engine Engine) collectWalkMetrics(device Device, client *gosnmp.GoSNMP, me
 		walkErr := client.BulkWalk(tableOID, walkFn)
 		statusReason := "完整 Walk 成功"
 		if walkErr != nil {
+			bulkRead := readCount
+			readCount = 0
 			values = values[:0]
 			log.Printf("bulk walk %s %s failed, fallback to walk: %v", device.Host, tableOID, walkErr)
 			walkErr = client.Walk(tableOID, walkFn)
 			if walkErr != nil {
-				values = values[:0]
 				log.Printf("walk %s %s failed: %v", device.Host, tableOID, walkErr)
-				scans = append(scans, MetricScan{DeviceID: device.ID, MetricID: metric.ID, Name: metric.Name, OID: tableOID, Status: "failed", Reason: walkErr.Error(), CheckedAt: now})
+				scans = append(scans, MetricScan{DeviceID: device.ID, MetricID: metric.ID, Name: metric.Name, OID: tableOID, Status: "failed", Reason: walkErr.Error(), ReadCount: max(bulkRead, readCount), CheckedAt: now})
 				continue
 			}
 			statusReason = "BulkWalk 失败，Walk 回退成功"
 		}
 		if len(values) == 0 {
-			scans = append(scans, MetricScan{DeviceID: device.ID, MetricID: metric.ID, Name: metric.Name, OID: tableOID, Status: "empty", Reason: "完整查询成功但没有数值", CheckedAt: now, LastSuccessAt: now})
+			status, reason := "empty", "完整查询成功但没有数值"
+			if readCount > 0 {
+				status, reason = "failed", "读取到的记录均无法转换为数值"
+			}
+			scans = append(scans, MetricScan{DeviceID: device.ID, MetricID: metric.ID, Name: metric.Name, OID: tableOID, Status: status, Reason: reason, ReadCount: readCount, CheckedAt: now, LastSuccessAt: now})
 			continue
+		}
+		status := "success"
+		if len(values) != readCount {
+			status = "partial"
+			statusReason = fmt.Sprintf("读取 %d 行，其中 %d 行可用于聚合", readCount, len(values))
 		}
 		samples = append(samples, MetricSample{
 			DeviceID:   device.ID,
@@ -269,13 +274,13 @@ func (engine Engine) collectWalkMetrics(device Device, client *gosnmp.GoSNMP, me
 			Value:      formatMetricFloat(metric, aggregateValues(values, metric.AggregateMethod)*metricScale(metric)),
 			CreatedAt:  now,
 		})
-		scans = append(scans, MetricScan{DeviceID: device.ID, MetricID: metric.ID, Name: metric.Name, OID: tableOID, Status: "success", Reason: statusReason, ItemCount: len(values), CheckedAt: now, LastSuccessAt: now})
+		scans = append(scans, MetricScan{DeviceID: device.ID, MetricID: metric.ID, Name: metric.Name, OID: tableOID, Status: status, Reason: statusReason, ReadCount: readCount, CheckedAt: now, LastSuccessAt: now})
 	}
 
 	return samples, scans
 }
 
-func (engine Engine) collectInterfaceMetrics(ctx context.Context, device Device, client *gosnmp.GoSNMP, metrics []MetricDefinition) ([]InterfaceMetricSample, []MetricScan) {
+func (engine Engine) collectInterfaceMetrics(ctx context.Context, device Device, client metricWalker, metrics []MetricDefinition) ([]InterfaceMetricSample, []MetricScan) {
 	now := time.Now().UTC()
 	samples := make([]InterfaceMetricSample, 0)
 	interfaceIDs := map[int]int64{}
@@ -334,15 +339,16 @@ func (engine Engine) collectInterfaceMetrics(ctx context.Context, device Device,
 			return nil
 		}
 
+		var upsertFailure error
 		sampleCount := len(samples)
 		err := client.BulkWalk(tableOID, walkFn)
 		statusReason := "完整 BulkWalk 成功"
 		if err != nil {
-			samples = samples[:sampleCount]
+			bulkRead := len(pending)
 			pending = pending[:0]
 			log.Printf("bulk walk %s %s failed, fallback to walk: %v", device.Host, tableOID, err)
 			if walkErr := client.Walk(tableOID, walkFn); walkErr != nil {
-				scans = append(scans, MetricScan{DeviceID: device.ID, MetricID: metric.ID, Name: metric.Name, OID: tableOID, Status: "failed", Reason: walkErr.Error(), CheckedAt: now})
+				scans = append(scans, MetricScan{DeviceID: device.ID, MetricID: metric.ID, Name: metric.Name, OID: tableOID, Status: "failed", Reason: walkErr.Error(), ReadCount: max(bulkRead, len(pending)), CheckedAt: now})
 				log.Printf("walk %s %s failed: %v", device.Host, tableOID, walkErr)
 				continue
 			}
@@ -354,6 +360,7 @@ func (engine Engine) collectInterfaceMetrics(ctx context.Context, device Device,
 				var upsertErr error
 				interfaceID, upsertErr = engine.Store.UpsertInterface(ctx, row.info)
 				if upsertErr != nil {
+					upsertFailure = upsertErr
 					log.Printf("upsert interface device=%d ifIndex=%d failed: %v", device.ID, row.ifIndex, upsertErr)
 					continue
 				}
@@ -367,7 +374,14 @@ func (engine Engine) collectInterfaceMetrics(ctx context.Context, device Device,
 			status = "empty"
 			statusReason = "完整查询成功但没有接口记录"
 		}
-		scans = append(scans, MetricScan{DeviceID: device.ID, MetricID: metric.ID, Name: metric.Name, OID: tableOID, Status: status, Reason: statusReason, ItemCount: count, CheckedAt: now, LastSuccessAt: now})
+		if upsertFailure != nil {
+			status = "partial"
+			if len(samples) == sampleCount {
+				status = "failed"
+			}
+			statusReason = fmt.Sprintf("接口信息写入失败 %d/%d 行：%v", count-(len(samples)-sampleCount), count, upsertFailure)
+		}
+		scans = append(scans, MetricScan{DeviceID: device.ID, MetricID: metric.ID, Name: metric.Name, OID: tableOID, Status: status, Reason: statusReason, ReadCount: count, CheckedAt: now, LastSuccessAt: now})
 	}
 
 	return samples, scans
@@ -417,6 +431,7 @@ func (engine Engine) evaluateCPUAlert(ctx context.Context, device Device, rule A
 		title := "CPU 使用率超过阈值"
 		if triggered {
 			engine.upsertAlertEvent(ctx, AlertEvent{
+				Rule: rule, Condition: fmt.Sprintf("%s %s %g%%", sample.MetricName, rule.Operator, rule.Threshold),
 				RuleID:     rule.ID,
 				DeviceID:   device.ID,
 				Severity:   severity(rule.Severity),
@@ -457,6 +472,7 @@ func (engine Engine) evaluateInterfaceDownAlert(ctx context.Context, device Devi
 		triggered := engine.conditionConfirmed(ctx, rule, device.ID, sample.InterfaceID, adminUp && (strings.TrimSpace(sample.Value) == "2" || strings.EqualFold(sample.Value, "down")))
 		if triggered {
 			engine.upsertAlertEvent(ctx, AlertEvent{
+				Rule: rule, Condition: "ifAdminStatus = Up 且 ifOperStatus = Down",
 				RuleID:      rule.ID,
 				DeviceID:    device.ID,
 				InterfaceID: sample.InterfaceID,
@@ -532,13 +548,13 @@ func (engine Engine) applyHealthAlertState(ctx context.Context, device Device, s
 		switch rule.RuleType {
 		case "device_offline":
 			if status == "offline" {
-				engine.upsertAlertEvent(ctx, AlertEvent{RuleID: rule.ID, DeviceID: device.ID, Severity: severity(rule.Severity), Title: offlineTitle, Message: fmt.Sprintf("%s 连续探测失败，已确认不可达。%s", device.Name, reason), Value: status, CreatedAt: time.Now().UTC(), DeviceName: device.Name})
+				engine.upsertAlertEvent(ctx, AlertEvent{Rule: rule, Condition: reason, RuleID: rule.ID, DeviceID: device.ID, Severity: severity(rule.Severity), Title: offlineTitle, Message: fmt.Sprintf("%s 连续探测失败，已确认不可达。%s", device.Name, reason), Value: status, CreatedAt: time.Now().UTC(), DeviceName: device.Name})
 			} else if status == "collection_error" {
 				engine.resolveAlertEvent(ctx, rule.ID, device.ID, 0, offlineTitle)
 			}
 		case "collection_error":
 			if status == "collection_error" {
-				engine.upsertAlertEvent(ctx, AlertEvent{RuleID: rule.ID, DeviceID: device.ID, Severity: severity(rule.Severity), Title: collectionTitle, Message: fmt.Sprintf("%s 的采集数据已超过 6 分钟未更新，但 SNMP 或 Ping 探测仍可达。%s", device.Name, reason), Value: status, CreatedAt: time.Now().UTC(), DeviceName: device.Name})
+				engine.upsertAlertEvent(ctx, AlertEvent{Rule: rule, Condition: reason, RuleID: rule.ID, DeviceID: device.ID, Severity: severity(rule.Severity), Title: collectionTitle, Message: fmt.Sprintf("%s 的采集数据已超过 6 分钟未更新，但 SNMP 或 Ping 探测仍可达。%s", device.Name, reason), Value: status, CreatedAt: time.Now().UTC(), DeviceName: device.Name})
 			} else if status == "offline" {
 				engine.resolveAlertEvent(ctx, rule.ID, device.ID, 0, collectionTitle)
 			}
@@ -595,37 +611,65 @@ func (engine Engine) queueAlertNotifications(ctx context.Context, event AlertEve
 			settings = NotificationSettings{Enabled: config.EmailEnabled, Targets: config.EmailTo, SendResolved: config.SendResolved, SubjectPrefix: config.SubjectPrefix}
 		}
 	}
-	if (action != "resolved" || settings.SendResolved) && settings.Enabled && len(settings.Targets) > 0 {
-		subject := alertNotificationSubject(settings.SubjectPrefix, event, action)
-		message := alertNotificationMessage(event, action)
-		for _, target := range settings.Targets {
-			target = strings.TrimSpace(target)
-			if target == "" {
-				continue
-			}
-			err := engine.Store.CreateAlertNotification(ctx, AlertNotification{EventID: event.ID, Channel: "email", Target: target, Subject: subject, Message: message})
-			if err != nil {
-				log.Printf("queue email notification failed: %v", err)
-			}
+	record := func(channel, reason string, notifications []AlertNotification) {
+		if err := engine.Store.RecordNotificationDecision(ctx, event.ID, action, channel, reason, notifications); err != nil {
+			log.Printf("record %s decision for event %d failed: %v", channel, event.ID, err)
 		}
 	}
+	if event.InterfaceID > 0 && event.Title == "接口状态 Down" {
+		followed, err := engine.Store.InterfaceNotificationFollowed(ctx, event.InterfaceID)
+		reason := "port_not_followed"
+		if err != nil {
+			log.Printf("read interface notification follow for %d: %v", event.InterfaceID, err)
+			reason = "config_error"
+		}
+		if err != nil || !followed {
+			record("email", reason, nil)
+			record("wecom_app", reason, nil)
+			return
+		}
+	}
+	queue := func(channel, prefix string, enabled, sendResolved bool, targets []string) {
+		reason, notifications := planAlertNotifications(event, action, channel, prefix, enabled, sendResolved, targets)
+		record(channel, reason, notifications)
+	}
+	queue("email", settings.SubjectPrefix, settings.Enabled, settings.SendResolved, settings.Targets)
 	if store, ok := engine.Store.(interface {
 		LoadWeComConfig(context.Context) (*wecomconfig.Config, error)
 	}); ok {
 		config, err := store.LoadWeComConfig(ctx)
 		if err != nil {
 			log.Printf("load WeCom notification config failed: %v", err)
-		} else if config != nil && config.Enabled && len(config.UserIDs) > 0 && (action != "resolved" || config.SendResolved) {
-			err := engine.Store.CreateAlertNotification(ctx, AlertNotification{
-				EventID: event.ID, Channel: "wecom_app", Target: strings.Join(config.UserIDs, "|"),
-				Subject: alertNotificationSubject("[SNMP Monitor]", event, action),
-				Message: alertNotificationMessage(event, action),
-			})
-			if err != nil {
-				log.Printf("queue WeCom notification failed: %v", err)
-			}
+			record("wecom_app", "config_error", nil)
+			return
+		}
+		if config != nil {
+			queue("wecom_app", "[SNMP Monitor]", config.Enabled, config.SendResolved, []string{strings.Join(config.UserIDs, "|")})
+			return
 		}
 	}
+	record("wecom_app", "unconfigured", nil)
+}
+
+func planAlertNotifications(event AlertEvent, action, channel, prefix string, enabled, sendResolved bool, targets []string) (string, []AlertNotification) {
+	if !enabled {
+		return "disabled", nil
+	}
+	if action == "resolved" && !sendResolved {
+		return "resolved_disabled", nil
+	}
+	var planned []AlertNotification
+	for _, target := range targets {
+		target = strings.TrimSpace(target)
+		if target != "" {
+			planned = append(planned, AlertNotification{EventID: event.ID, Channel: channel, Target: target,
+				Subject: alertNotificationSubject(prefix, event, action), Message: alertNotificationMessage(event, action)})
+		}
+	}
+	if len(planned) == 0 {
+		return "no_targets", nil
+	}
+	return "queued", planned
 }
 
 func alertNotificationSubject(prefix string, event AlertEvent, action string) string {

@@ -1,5 +1,6 @@
 services:
   postgres:
+    restart: unless-stopped
     image: postgres:18-alpine
     container_name: snmp-monitor-postgres
     environment:
@@ -21,6 +22,7 @@ services:
       - snmp-monitor-net
 
   api-gateway:
+    restart: unless-stopped
     build:
       context: ./api-gateway
     container_name: snmp-monitor-api
@@ -73,6 +75,7 @@ services:
       - snmp-monitor-net
 
   collector-go:
+    restart: unless-stopped
     build:
       context: ./collector-go
     container_name: snmp-monitor-collector
@@ -132,6 +135,7 @@ services:
       - snmp-monitor-net
 
   discovery-worker:
+    restart: unless-stopped
     build:
       context: ./collector-go
       dockerfile: Dockerfile.discovery
@@ -149,6 +153,7 @@ services:
       - snmp-monitor-net
 
   notifier:
+    restart: unless-stopped
     build:
       context: ./collector-go
       dockerfile: Dockerfile.notifier
@@ -202,7 +207,26 @@ services:
     networks:
       - snmp-monitor-net
 
+  probe-worker:
+    build:
+      context: ./collector-go
+      dockerfile: Dockerfile.probe
+    restart: unless-stopped
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    environment:
+      PROBE_ALLOWED_CIDRS: ${PROBE_ALLOWED_CIDRS:-}
+      DATABASE_URL: postgres://snmp:snmp@postgres:5432/snmp_monitor?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
+    networks:
+      - snmp-monitor-net
+
   web-vue3:
+    restart: unless-stopped
     build:
       context: ./web-vue3
     container_name: snmp-monitor-web

@@ -163,6 +163,25 @@ sudo ufw allow from 管理网段 to any port 13000 proto tcp
 
 通常只需向用户开放 `15173/tcp`。数据库端口 `5432` 不应开放到公网。
 
+### 4.6 使用已构建镜像
+
+Linux x86_64 可使用同版本交付包中的 Linux/amd64 镜像，省去现场编译。解压包含 `images.tar`、`compose.yaml`、`.env.example` 和 `postgres/` 的交付包，在解压目录执行：
+
+```bash
+docker load -i images.tar
+```
+
+首次安装时复制 `.env.example` 为 `.env`，填写发布包对应的 `IMAGE_VERSION`，设定独立的 `POSTGRES_PASSWORD`、`ADMIN_PASSWORD` 和 `JWT_SECRET`，并限制配置文件读取权限。已经使用交付包部署的站点须保留原 `.env` 中的项目名、凭据和数据卷，备份后再更新镜像版本。目录中的 `compose.yaml` 可直接用 Linux Docker Compose 启动：
+
+```bash
+chmod 600 .env
+docker compose up -d --no-build
+docker compose ps -a
+curl -fsS http://127.0.0.1:15173/health
+```
+
+常驻服务使用 `unless-stopped`，迁移器完成后退出。服务器重启后由 Docker 引擎恢复容器，Linux 服务器需配置 Docker 服务随系统启动。
+
 ## 5. 数据持久化和存储保护
 
 PostgreSQL 数据保存在 Compose 创建的 `postgres-data` 命名卷中。实际卷名会带项目名前缀，例如 `snmp_postgres-data` 或 `snmp-for_postgres-data`，应以当前服务器查询结果为准。

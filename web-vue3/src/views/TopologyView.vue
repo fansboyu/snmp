@@ -1425,6 +1425,13 @@ watch(maximized, async () => {
           </p>
           <el-divider v-if="selectedNode.device_id" content-position="left">下联终端</el-divider>
           <div v-if="selectedNode.device_id" v-loading="nodeEndpointsLoading" class="topology-endpoints">
+            <p v-if="nodeEndpoints?.wireless_aps?.length">
+              已确认接入的 AP
+              <el-button v-for="ap in nodeEndpoints.wireless_aps" :key="ap.id" link type="primary"
+                @click="router.push(`/devices/${selectedNode?.device_id}/interfaces/${ap.interface_id}`)">
+                {{ ap.name || ap.mac }} · {{ ap.interface_name }}
+              </el-button>
+            </p>
             <el-alert
               v-if="nodeEndpointsError"
               type="error"
@@ -1570,10 +1577,15 @@ watch(maximized, async () => {
           <p>
             B：{{ targetNode?.label }} · {{ selectedLink.target_interface_name || '端口未绑定' }}
           </p>
-          <p v-if="sourceLinkPort || targetLinkPort">
-            端口状态：A {{ sourceLinkPort ? statusNames[sourceLinkPort.oper_status || 'unknown'] || sourceLinkPort.oper_status : '未绑定' }}
-            · B {{ targetLinkPort ? statusNames[targetLinkPort.oper_status || 'unknown'] || targetLinkPort.oper_status : '未绑定' }}
-          </p>
+          <div v-for="(port, index) in [sourceLinkPort, targetLinkPort]" :key="index">
+            <p v-if="port">
+              {{ index === 0 ? 'A 端' : 'B 端' }} · 最近端口状态
+              {{ ['1', 'up'].includes(port.oper_status || '') ? 'UP' : ['2', 'down'].includes(port.oper_status || '') ? 'DOWN' : '未知' }}
+              · {{ localTime(port.oper_status_sampled_at) }}
+              <el-tag v-if="!port.oper_status_sampled_at || Date.now() - Date.parse(port.oper_status_sampled_at) > 180000" size="small" type="warning">状态缺失或过期</el-tag>
+              <el-button type="primary" link @click="router.push(`/devices/${port.device_id}/interfaces/${port.id}`)">查看端口流量</el-button>
+            </p>
+          </div>
           <p>
             证据：{{ selectedLink.protocols?.join(' / ') || '手工' }} ·
             {{

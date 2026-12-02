@@ -1,7 +1,7 @@
 ﻿Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $script:PackageRoot = $PSScriptRoot
-$script:AppServices = @('api-gateway', 'web-vue3', 'collector-go', 'discovery-worker', 'notifier')
+$script:AppServices = @('api-gateway', 'web-vue3', 'collector-go', 'discovery-worker', 'notifier', 'syslog-collector', 'probe-worker')
 
 function Invoke-Docker {
     param([string[]]$Arguments)

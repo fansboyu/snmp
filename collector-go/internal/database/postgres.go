@@ -369,6 +369,16 @@ func ensureRuntimeSchemaOnce(ctx context.Context, pool *pgxpool.Pool) error {
 			config jsonb not null,
 			updated_at timestamptz not null default now()
 		);
+alter table alert_events add column if not exists trigger_evidence jsonb;
+alter table alert_notifications add column if not exists event_phase text;
+create table if not exists alert_notification_decisions (
+  event_id bigint not null references alert_events(id) on delete cascade,
+  event_phase text not null,
+  channel text not null,
+  reason text not null,
+  primary key (event_id, event_phase, channel)
+);
+
 		alter table alert_notifications add column if not exists subject text;
 		alter table alert_notifications add column if not exists error text;
 		alter table alert_notifications add column if not exists retry_count integer not null default 0;
@@ -787,35 +797,24 @@ func (store *PostgresStore) SaveSamples(ctx context.Context, samples []collector
 		`, sample.DeviceID, sample.MetricID, sample.Value, sample.CreatedAt)
 	}
 
-	results := store.pool.SendBatch(ctx, batch)
-	defer results.Close()
-
-	for range samples {
-		if _, err := results.Exec(); err != nil {
-			return err
-		}
-	}
-	return nil
+	// Close drains all statements and returns the implicit transaction's final error.
+	return store.pool.SendBatch(ctx, batch).Close()
 }
 
 func (store *PostgresStore) SaveMetricScans(ctx context.Context, scans []collector.MetricScan) error {
 	batch := &pgx.Batch{}
 	for _, scan := range scans {
-		batch.Queue(`insert into snmp_metric_scans(device_id,metric_id,metric_name,oid,status,reason,item_count,checked_at,last_success_at)
-		values($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		batch.Queue(`insert into snmp_metric_scans(device_id,metric_id,metric_name,oid,status,reason,item_count,checked_at,last_success_at,read_count,saved_count,last_valid_sample_at)
+		values($1,$2,$3,$4,$5,$6,$7,$8,$9,$7,$10,$11)
 		on conflict(device_id,metric_id) do update set metric_name=excluded.metric_name,oid=excluded.oid,status=excluded.status,
 		reason=excluded.reason,item_count=excluded.item_count,checked_at=excluded.checked_at,
-		last_success_at=coalesce(excluded.last_success_at,snmp_metric_scans.last_success_at)`,
-			scan.DeviceID, scan.MetricID, scan.Name, scan.OID, scan.Status, scan.Reason, scan.ItemCount, scan.CheckedAt, nullableTime(scan.LastSuccessAt))
+		read_count=excluded.read_count,saved_count=excluded.saved_count,
+  last_valid_sample_at=greatest(excluded.last_valid_sample_at,snmp_metric_scans.last_valid_sample_at),
+  last_success_at=greatest(excluded.last_success_at,snmp_metric_scans.last_success_at)`,
+			scan.DeviceID, scan.MetricID, scan.Name, scan.OID, scan.Status, scan.Reason, scan.ReadCount, scan.CheckedAt, nullableTime(scan.LastSuccessAt), scan.SavedCount, nullableTime(scan.LastValidSampleAt))
 	}
-	results := store.pool.SendBatch(ctx, batch)
-	defer results.Close()
-	for range scans {
-		if _, err := results.Exec(); err != nil {
-			return err
-		}
-	}
-	return nil
+	// Close drains all statements and returns the implicit transaction's final error.
+	return store.pool.SendBatch(ctx, batch).Close()
 }
 
 func (store *PostgresStore) UpsertInterface(ctx context.Context, info collector.InterfaceInfo) (int64, error) {
@@ -889,15 +888,8 @@ func (store *PostgresStore) SaveInterfaceSamples(ctx context.Context, samples []
 		`, sample.DeviceID, sample.InterfaceID, sample.MetricID, sample.Value, sample.CreatedAt)
 	}
 
-	results := store.pool.SendBatch(ctx, batch)
-	defer results.Close()
-
-	for range samples {
-		if _, err := results.Exec(); err != nil {
-			return err
-		}
-	}
-	return nil
+	// Close drains all statements and returns the implicit transaction's final error.
+	return store.pool.SendBatch(ctx, batch).Close()
 }
 
 func (store *PostgresStore) SaveNeighbors(ctx context.Context, deviceID int64, neighbors []collector.NeighborInfo) error {
@@ -1204,10 +1196,11 @@ func (store *PostgresStore) UpsertAlertEvent(ctx context.Context, event collecto
 			title,
 			message,
 			value_text,
+			trigger_evidence,
 			triggered_at,
 			last_seen_at
 		)
-		values ($1, $2, nullif($3, 0), $4, 'active', $5, $6, $7, $8, $8)
+		values ($1, $2, nullif($3, 0), $4, 'active', $5, $6, $7, jsonb_build_object('rule_name',$9::text,'rule_type',$10::text,'condition',$11::text,'duration_seconds',$12::integer,'message',$6::text,'value',$7::text), $8, $8)
 		on conflict (
 			coalesce(rule_id, 0),
 			coalesce(device_id, 0),
@@ -1221,7 +1214,7 @@ func (store *PostgresStore) UpsertAlertEvent(ctx context.Context, event collecto
 			value_text = excluded.value_text,
 			last_seen_at = excluded.last_seen_at
 		returning id, (xmax = 0) as created
-	`, event.RuleID, event.DeviceID, event.InterfaceID, event.Severity, event.Title, event.Message, event.Value, event.CreatedAt).Scan(&id, &created)
+	`, event.RuleID, event.DeviceID, event.InterfaceID, event.Severity, event.Title, event.Message, event.Value, event.CreatedAt, event.Rule.Name, event.Rule.RuleType, event.Condition, event.Rule.DurationSeconds).Scan(&id, &created)
 	return id, created, err
 }
 
@@ -1272,22 +1265,34 @@ func (store *PostgresStore) ResolveAlertEvent(ctx context.Context, ruleID int64,
 	return &event, err
 }
 
-func (store *PostgresStore) CreateAlertNotification(ctx context.Context, notification collector.AlertNotification) error {
-	_, err := store.pool.Exec(ctx, `
-		insert into alert_notifications (
-			event_id,
-			channel,
-			target,
-			status,
-			subject,
-			message,
-			next_retry_at,
-			updated_at
-		)
-		values ($1, $2, $3, 'pending', $4, $5, now(), now())
-		on conflict (event_id, channel, target, subject) do nothing
-	`, notification.EventID, notification.Channel, notification.Target, notification.Subject, notification.Message)
-	return err
+func (store *PostgresStore) InterfaceNotificationFollowed(ctx context.Context, id int64) (bool, error) {
+	var followed bool
+	err := store.pool.QueryRow(ctx, "select notification_followed from device_interfaces where id=$1", id).Scan(&followed)
+	return followed, err
+}
+
+func (store *PostgresStore) RecordNotificationDecision(ctx context.Context, eventID int64, phase, channel, reason string, notifications []collector.AlertNotification) error {
+	tx, err := store.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	for _, n := range notifications {
+		_, err := tx.Exec(ctx, `insert into alert_notifications
+			(event_id,event_phase,channel,target,status,subject,message,next_retry_at,updated_at)
+			values ($1,$2,$3,$4,'pending',$5,$6,now(),now())
+			on conflict (event_id,channel,target,subject) do nothing`,
+			eventID, phase, channel, n.Target, n.Subject, n.Message)
+		if err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec(ctx, `insert into alert_notification_decisions(event_id,event_phase,channel,reason)
+		values($1,$2,$3,$4) on conflict do nothing`, eventID, phase, channel, reason)
+	if err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (store *PostgresStore) ResetStaleSendingNotifications(ctx context.Context, staleAfter time.Duration) error {

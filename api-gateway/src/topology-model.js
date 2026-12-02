@@ -194,8 +194,11 @@ export function deriveLinkState(link, ports, evidence, nodes, now = Date.now()) 
     .filter(Boolean)
     .map((id) => ports.find((p) => String(p.id) === String(id)))
     .filter(Boolean)
-  const fresh = (p) => p.last_seen_at && now - Date.parse(p.last_seen_at) <= 180000
-  if (endpoints.some((p) => fresh(p) && ['2', 'down'].includes(String(p.admin_status))))
+  const fresh = (p, field = 'oper_status_sampled_at') => {
+    const timestamp = field in p ? p[field] : p.last_seen_at
+    return timestamp && now - Date.parse(timestamp) <= 180000
+  }
+  if (endpoints.some((p) => fresh(p, 'admin_status_sampled_at') && ['2', 'down'].includes(String(p.admin_status))))
     return { status: 'disabled', reason: '端口管理关闭' }
   if (endpoints.some((p) => fresh(p) && ['2', 'down'].includes(String(p.oper_status))))
     return { status: 'down', reason: '最新端口运行状态为 DOWN' }

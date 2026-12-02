@@ -23,7 +23,20 @@ export async function topologyInventory(db) {
       (select max(last_seen_at) from device_interfaces where device_id=d.id)) as last_seen_at) activity on true`),
     () =>
       db.query(
-        'select id,device_id,if_index,if_name,if_descr,if_alias,admin_status,oper_status,speed_bps,last_seen_at from device_interfaces',
+        `select i.id,i.device_id,i.if_index,i.if_name,i.if_descr,i.if_alias,i.speed_bps,i.last_seen_at,
+          coalesce(op.value_text,i.oper_status) as oper_status, op.created_at as oper_status_sampled_at,
+          coalesce(adm.value_text,i.admin_status) as admin_status, adm.created_at as admin_status_sampled_at
+          from device_interfaces i
+          left join lateral (
+            select s.value_text, s.created_at from interface_metric_samples s
+            where s.interface_id=i.id and s.metric_id in (select id from metric_definitions where name='ifOperStatus')
+            order by s.created_at desc limit 1
+          ) op on true
+          left join lateral (
+            select s.value_text, s.created_at from interface_metric_samples s
+            where s.interface_id=i.id and s.metric_id in (select id from metric_definitions where name='ifAdminStatus')
+            order by s.created_at desc limit 1
+          ) adm on true`,
       ),
     () => db.query("select * from topology_identities where updated_at>now()-interval '1 day'"),
     () => db.query('select * from device_neighbors order by id'),
